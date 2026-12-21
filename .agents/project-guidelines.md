@@ -1,52 +1,45 @@
 # db-kit project guidelines
 
-`@andrewpopov/db-kit`: fleet database toolkit. Open SQLite (`better-sqlite3`) or
-Postgres (`pg.Pool`) from a `DATABASE_URL` with fleet-standard settings, and a
-log-safe description of the connection. Status: in progress (PKG-175; v0.1 scope
-item 1, config + connect). The codec manifest landed in PKG-176; clone and cluster ops arrive in later tickets.
-Fleet-wide package rules live in `packages-meta`; this package's source and packed
-exports are authoritative. Prisma apps keep `@andrewpopov/prisma-tools` for provider
-selection; this kit handles Drizzle/raw-driver connections and ORM-independent pooling configuration.
+`@andrewpopov/db-kit`: fleet database toolkit. Opens SQLite (`better-sqlite3`) or Postgres (`pg.Pool`) from a `DATABASE_URL` with fleet-standard settings and a log-safe description, declares per-column codecs, clones SQLite to Postgres and back (`db-kit clone`), routes pooled connections (`db-kit pool`) and tests on both dialects. Fleet rules live in `packages-meta`; personal workflow rules load from `~/proj/CLAUDE.md`. Prisma apps keep `@andrewpopov/prisma-tools` for provider selection.
 
-## Layout
+## Commands and gates
 
-- `src/url.ts`: `parseDatabaseUrl` / `describe`, the zod config schema (discriminated on `dialect`).
-- `src/sqlite.ts`, `src/postgres.ts`: one `open*` each; `src/open.ts` dispatches on dialect.
-- `src/drizzle.ts`: `drizzleFor`, on the `./drizzle` subpath so `drizzle-orm` stays an optional peer.
-- `src/codecs/`: the per-column codec manifest (PKG-176). `manifest.ts` (zod schema), `implementations.ts` (each codec parses
-  either dialect into one logical value and renders it back; `canonical` renders it for comparison), `bound.ts` (NULL rule +
-  `CodecError` naming table.column), `introspect.ts`, `validate.ts`, `pg-types.ts` (`POSTGRES_CODEC_TYPES`, the `pg` read config).
-- `src/clone/` (PKG-177a part 1, subpath `./clone`, bin `db-kit`): `snapshot.ts` (verified snapshot via `@andrewpopov/db-backup`), `catalog.ts` (every target catalog read), `rules.ts` (facts to refusals), `source.ts` (snapshot scan, sequence restart values), `plan.ts` (`planClone`), `errors.ts` (the refusal-code allowlist), `cli.ts`; part 2 adds `execute.ts` (the one-transaction clone), `load.ts` (COPY text), `verify.ts` (row-by-row verification), `order.ts` (key ordering on both sides). `reverse.ts` is the Postgres to SQLite clone (PKG-177b). `scripts/clone-perf.mjs` is the throughput harness.
-- `src/testing/` (PKG-181, subpath `./testing`): `postgres.ts` (`startTestPostgres`, `createTestDatabase`; `embedded-postgres` is an optional peer loaded lazily), `dialects.ts` (`describeEachDialect`; vitest loaded lazily), `parity.ts` (`compareSchemas`). `src/test-support/embedded-pg.ts` is this repo's own thin wrapper over it. `src/testing/fixtures/` is run only by a child vitest and is not built.
-- `src/errors.ts`: `DbKitError` (typed codes) and `scrubError`.
-- `src/test-support/embedded-pg.ts`: starts a real throwaway Postgres (`embedded-postgres`, temp dir,
-  random port, password auth, TLS with a self-signed cert). Never skip the Postgres tests: a skipped dialect is rot.
-- ESM-only (`"type": "module"`, NodeNext). `dist/` is tracked: consumers install from a git tag.
+Run tests, typechecks and builds through `lane run --repo db-kit --lane default -- <cmd>` (`~/proj/CLAUDE.md`, *Tests and lanes*). `.lane-broker.json` declares lanes `default` (4 cores, remote) and `prepush`.
 
-## Design decisions
+| Command | What it does |
+|---|---|
+| `npm test` | `vitest run`, including real-Postgres tests (`embedded-postgres`, temp dir, random port); never skip them |
+| `npm run typecheck` | `tsc --noEmit -p tsconfig.typecheck.json` |
+| `npm run compile` | `rm -rf dist && tsc` |
+| `npm run verify:dist-fresh` | fails when committed `dist/` differs from a fresh build; commit `src/` and `dist/` first |
+| `npm run verify:pack` | packs and smoke-tests the entries |
+| `npm run verify:pool` | `scripts/verify-pooling.mjs` |
+| `npm run audit:runtime`, `npm run audit:development` | `npm audit` at `--audit-level=high` |
+| `npm run verify` | typecheck, test, compile, verify:dist-fresh, verify:pack, both audits |
+| `npm run hooks` | once per clone: sets `core.hooksPath` to `.githooks` |
 
-- **The password never reaches a message.** Parse errors are built from structural facts (scheme,
-  field names), never the URL. Driver errors from Postgres are re-created by `scrubError` (message
-  and code scrubbed, original NOT kept as `cause`). `describe()` prints `***`. Keep it that way:
-  never interpolate a URL or `config.password` into an error.
-- **Settings are verified, not assumed.** SQLite pragmas are read back after being set and a
-  mismatch throws `SQLITE_PRAGMA_UNVERIFIED`. Postgres `statement_timeout` is a per-connection startup parameter.
-- **sslmode defaults to `disable`** (what `pg` does without TLS); remote databases must say
-  `require`, `verify-ca` or `verify-full` explicitly. Only `verify-full` checks the hostname.
-- `applicationName` has no default on purpose: it is how an operator finds a connection in `pg_stat_activity`.
+`.githooks/pre-push` runs the same chain. `dist/` is tracked: consumers install from a git tag, so run `npm run compile` after any `src/` change. Release: `npm run release:note` writes a fragment in `.changes/unreleased/`; follow `RELEASING.md`.
 
-- **Codecs never infer and never echo a value.** A column's logical type is declared; `CodecError` messages name
-  table.column and the reason only, since a value may be personal data. The `preserve*` options default to `true`
-  (an engine move keeps existing contracts); only an explicit `false` changes the Postgres column type.
+## Architecture rules
 
-## Rules
+The numbered rules and the test that guards each are in [`docs/architecture/rules.md`](../docs/architecture/rules.md). Layout, one line per area:
 
-- Every export is a compatibility commitment; add a `.changes/unreleased/` fragment for any
-  user-visible change (see `RELEASING.md`). Do not hand-edit `CHANGELOG.md`.
-- Dependencies: `better-sqlite3` must stay `^13` (older aborts on Node 24.19+).
+- `src/url.ts`, `src/sqlite.ts`, `src/postgres.ts`, `src/open.ts`, `src/errors.ts`, `src/health.ts`: config, the two `open*` functions, `DbKitError` and `scrubError`.
+- `src/drizzle.ts`, `src/prisma.ts`: subpaths so `drizzle-orm` stays an optional peer and Prisma is never imported.
+- `src/codecs/`: the manifest, codec implementations, NULL rule, introspection and validation.
+- `src/clone/`: snapshot, catalog reads, refusal rules, plan, execute, verify, reverse, export; `src/clone.ts` is the `./clone` entry. `scripts/clone-perf.mjs` is the throughput harness.
+- `src/testing/`: `startTestPostgres`, `describeEachDialect`, `compareSchemas`; its `fixtures/` run only in a child vitest and are not built. `src/test-support/embedded-pg.ts` is this repo's own wrapper.
+- `src/pooling.ts`, `src/pooling-cli.ts`: pool routing and the PgBouncer renderer.
 
-## Verify
+## Conventions
 
-`npm ci && npm run verify` (typecheck, tests incl. real Postgres, build, dist freshness, pack
-smoke, audits). `verify:dist-fresh` needs `src/` and `dist/` committed first. The committed
-`.githooks/pre-push` runs the same chain.
+- ESM only (`"type": "module"`, NodeNext). `better-sqlite3` stays `^13` (older aborts on Node 24.19+).
+- A new export goes in the entry file, in `package.json` `exports` if it is a new subpath, and in the README `## API` section in the same change.
+- Never skip the Postgres tests: a skipped dialect is rot.
+- No `any`; TypeScript only.
+
+## Pointers
+
+- Usage, defaults and every export: `README.md` (`## API`, then one section per area). Docs map: [`docs/README.md`](../docs/README.md).
+- Contribution and release: `RELEASING.md`, `CHANGELOG.md`.
+- Fleet package standards: `agent_brain/knowledge/shared-package-standards.md`.
