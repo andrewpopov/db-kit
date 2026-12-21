@@ -1,6 +1,6 @@
 # @andrewpopov/db-kit
 
-Fleet database toolkit. v0.1 so far: open **SQLite** or **Postgres** from a `DATABASE_URL` with fleet-standard settings, and describe the connection without leaking its password.
+Fleet database toolkit: open **SQLite** or **Postgres** from a `DATABASE_URL` with fleet-standard settings, describe the connection without leaking its password, declare per-column codecs, clone SQLite to Postgres and back, route pooled connections and test on both dialects.
 
 ESM-only, Node `^22.12 || ^24 || >=26`. Install from a git tag: `github:andrewpopov/db-kit#vX.Y.Z`.
 
@@ -22,16 +22,103 @@ const db = drizzleFor(handle); // BetterSQLite3Database | NodePgDatabase (narrow
 await handle.close(); // idempotent
 ```
 
-| Export | What |
-|---|---|
-| `parseDatabaseUrl(url)` | URL -> zod-validated `DatabaseConfig` (`dialect: 'sqlite' \| 'postgres'`). Throws `DbKitError('INVALID_DATABASE_URL')`. |
-| `describe(config)` | Log-safe string. Also accepts a raw URL string; one that does not parse is reduced to `scheme://[***@]host`. |
-| `openSqlite(config, opts)` | `{ dialect, db, health(), close() }`, `db` is a `better-sqlite3` `Database`. |
-| `openPostgres(config, opts)` | `{ dialect, pool, health(), close() }`, `pool` is a `pg.Pool`. |
-| `openDatabase(url, { sqlite?, postgres? })` | Parse, then dispatch on the scheme. |
-| `drizzleFor(handle)` | `drizzle-orm/better-sqlite3` or `drizzle-orm/node-postgres` instance (from `@andrewpopov/db-kit/drizzle`). |
-| `DbKitError` | `code`: `INVALID_DATABASE_URL`, `INVALID_OPTIONS`, `SQLITE_PRAGMA_UNVERIFIED`, `SQLITE_OPEN_FAILED`, `INVALID_MANIFEST`, `CODEC_NULL`, `CODEC_INVALID`, `CODEC_LOSSY`. |
-| `parseCodecManifest`, `buildCodecs`, `validateManifest`, `introspectSqlite`, `introspectPostgres`, `POSTGRES_CODEC_TYPES`, `CodecError` | Codec manifest, see below. |
+Every runtime export of every `package.json` `exports` entry, from source. ESM-only. Recipes for the codec manifest, clone, export and testing follow in their own sections.
+
+| Entry | Source | Notes |
+|---|---|---|
+| `.` | `src/index.ts` | Open, parse, describe, codecs, pool routing. Loads `better-sqlite3`, `pg` and `zod` |
+| `./drizzle` | `src/drizzle.ts` | Needs the optional peer `drizzle-orm` |
+| `./prisma` | `src/prisma.ts` | Runs the app's own `prisma` binary; no Prisma dependency |
+| `./clone` | `src/clone.ts` | SQLite to Postgres clone, Postgres to SQLite reverse clone and export |
+| `./testing` | `src/testing.ts` | Needs the optional peers `embedded-postgres` and (for `describeEachDialect`) `vitest` |
+| `./pooling` | `src/pooling.ts` | Same names as the pooling exports of `.` |
+
+The package also ships the `db-kit` binary (`dist/bin.js`): `db-kit clone ...` (see *Clone*) and `db-kit pool (plan|render) --config <manifest.json> [--output-dir <new-private-directory>]` (see *Shared PgBouncer defaults*). Any other first argument prints a usage line and exits 2.
+
+### `.` (root)
+
+**Open.**
+- `openDatabase(url: string, opts: OpenDatabaseOptions = {}): DatabaseHandle`: parses `url` and dispatches on the dialect. Throws `DbKitError('INVALID_OPTIONS')` `postgres options (with applicationName) are required for a Postgres URL` when a Postgres URL has no `opts.postgres`.
+- `openDatabaseFromEnvironment(env, opts: OpenDatabaseOptions & PoolRoutingOptions = {}): DatabaseHandle`: `openDatabase(runtimeDatabaseUrl(env, opts), opts)`. A Postgres runtime needs `POOLED_DATABASE_URL` (see `runtimeDatabaseUrl`).
+- `openSqlite(config: SqliteConfig, opts: SqliteOptions = {}): SqliteHandle`: opens with `journal_mode=WAL` (not requested when `readonly`; in-memory databases report `memory`), `busy_timeout`, `foreign_keys=ON`, `synchronous=NORMAL`, each read back. `busyTimeoutMs` defaults to `DEFAULT_BUSY_TIMEOUT_MS` (5000), `readonly` to `false`. Throws `INVALID_OPTIONS` `busyTimeoutMs must be a non-negative integer`; `SQLITE_OPEN_FAILED` `Could not open SQLite database <path>: <reason>`; `SQLITE_PRAGMA_UNVERIFIED` `SQLite pragma <name> did not take effect: expected <x>, read back <y>` (the handle is closed first).
+- `openPostgres(config: PostgresConfig, opts: PostgresOptions): PostgresHandle`: builds a lazy `pg.Pool` (the first connection happens on first use). Defaults: `statementTimeoutMs` 30000 (`DEFAULT_STATEMENT_TIMEOUT_MS`; `0` disables), `poolSize` 10, `idleTimeoutMs` 30000, `connectionTimeoutMs` 10000, `healthTimeoutMs` 5000, `codecSession` `false`; `tlsCa` and `onPoolError` have no default. Throws `INVALID_OPTIONS` `applicationName is required for Postgres connections`, `<name> must be a non-negative integer` (for the four timeouts), or `poolSize must be a positive integer`. Pool errors reach `onPoolError` scrubbed of the password.
+- Handles: `SqliteHandle { dialect: 'sqlite', db: better-sqlite3 Database, health(), close() }` and `PostgresHandle { dialect: 'postgres', pool: pg.Pool, health(), close() }`. `health(): Promise<HealthResult>` never throws; a Postgres probe uses a throwaway client bounded by `healthTimeoutMs` and returns `error: '<described url>: <reason>'`, `handle is closed` after `close()`. `close()` is idempotent (Postgres: concurrent calls share one shutdown).
+- Types: `DatabaseHandle` (`SqliteHandle | PostgresHandle`), `OpenDatabaseOptions` (`sqlite?`, `postgres?`), `SqliteOptions` (`busyTimeoutMs`, `readonly`), `SqliteHandle`, `PostgresOptions` (`applicationName`, `statementTimeoutMs`, `poolSize`, `codecSession`, `idleTimeoutMs`, `connectionTimeoutMs`, `healthTimeoutMs`, `tlsCa`, `onPoolError`), `PostgresHandle`, `HealthResult` (`ok`, `latencyMs`, `error?`).
+- Constants: `DEFAULT_BUSY_TIMEOUT_MS` = 5000, `DEFAULT_STATEMENT_TIMEOUT_MS` = 30000.
+
+**URL.**
+- `parseDatabaseUrl(url: string): DatabaseConfig`: forms are in *URL forms*. Throws `DbKitError('INVALID_DATABASE_URL')` with a message `Invalid DATABASE_URL: <reason>` that never contains the URL.
+- `describe(config: DatabaseConfig | string): string`: `sqlite:<path>` or `postgres://[user[:***]@]host:port/database?sslmode=<mode>`. A string that does not parse is reduced to `scheme://[***@]host`, or `<unparseable DATABASE_URL>`.
+- `DatabaseConfigSchema`: the zod schema, a discriminated union on `dialect`. `SSL_MODES`: `['disable', 'require', 'verify-ca', 'verify-full']`.
+- Types: `DatabaseConfig`, `SqliteConfig` (`path`, `inMemory`), `PostgresConfig` (`host`, `port`, `database`, `user?`, `password?`, `sslmode`), `SslMode`.
+
+**Errors.**
+- `DbKitError` (`new DbKitError(code: DbKitErrorCode, message: string, options?: { cause?: unknown })`): `code`, `name = 'DbKitError'`. `DbKitErrorCode` is one of `INVALID_DATABASE_URL`, `INVALID_OPTIONS`, `SQLITE_PRAGMA_UNVERIFIED`, `SQLITE_OPEN_FAILED`, `INVALID_MANIFEST`, `CODEC_NULL`, `CODEC_INVALID`, `CODEC_LOSSY`, `CLONE_REFUSED`, `CLONE_OUTCOME`, `TEST_POSTGRES_START_FAILED`.
+
+**Pool routing.**
+- `runtimeDatabaseUrl(env, options: PoolRoutingOptions = {}): string`: picks the URL for `purpose` (`'runtime'` default, `'migration'`, `'backup'`, `'session'`) and `pooling` (`'required'` default, `'preferred'`, `'off'`). `DATABASE_URL` is required; a `file:` or `sqlite:` URL is returned as is. A non-`runtime` purpose or `pooling: 'off'` returns `DATABASE_URL`. Otherwise `POOLED_DATABASE_URL` is returned; when it is unset, `'preferred'` returns `DATABASE_URL` and `'required'` throws. Throws `INVALID_OPTIONS`: `DATABASE_URL is required`, `POOLED_DATABASE_URL is required for PostgreSQL runtime connections`, `Pooled connection must preserve the direct database, credentials and schema`, `Unsupported connection purpose or pooling policy`, `A PostgreSQL URL is required`.
+- `renderPgBouncer(options: PgBouncerOptions): PgBouncerFiles`: pure renderer, never writes files or prints secrets. Returns `{ config, auth, runtimeUrls, serverConnectionCap }` (`config` and `auth` are sensitive: install with mode 0600). Defaults: `listenPort` 6432, `maxClientConnections` 200, `authFile` `/etc/db-kit-pool/users.txt`, `socketDirectory` `/run/db-kit-pool`; per database `poolSize` 5, `reservePoolSize` 2, `maxServerConnections` `poolSize + reservePoolSize`. Throws `INVALID_OPTIONS` for an empty database list, a name that is unsafe, duplicated or different from its upstream database, a missing upstream user or password, conflicting credentials for one role, a pool larger than its cap or the client limit, caps above `serverConnectionBudget`, mixed upstream TLS modes, and `verify-ca` or `verify-full` without `serverTlsCaFile`.
+- Types: `PoolRoutingOptions`, `PgBouncerDatabase` (`name`, `url`, `poolSize?`, `reservePoolSize?`, `maxServerConnections?`, `mode?`), `PgBouncerOptions` (`databases`, `serverConnectionBudget`, `listenPort?`, `maxClientConnections?`, `authFile?`, `socketDirectory?`, `serverTlsCaFile?`), `PgBouncerFiles`.
+
+**Codec manifest** (see *Codec manifest*).
+- `parseCodecManifest(input: unknown): CodecManifest`: validates and normalises; defaults `preserveText` and `preserveInteger` to `true`, `acceptSqliteNumeric` and `acceptSqliteDatetimeText` to `false`. Throws `INVALID_MANIFEST` `invalid codec manifest: <path>: <message>; ...`, never quoting a value.
+- `CodecManifestSchema`: the zod schema behind it; a table entry `{ copy: false, reason }` moves to `skipped`.
+- `buildCodecs(manifest: CodecManifest): ManifestCodecs`: `column(table, column): ColumnCodec` (throws `INVALID_MANIFEST` for an undeclared one) and `copyColumns(table): string[]` (declared, non-generated columns in manifest order). A `ColumnCodec` has `table`, `column`, `spec`, `nullable`, `generated`, `pgTypes`, `toPostgres(sqliteValue)`, `toSqlite(pgValue)` and `canonical(value, dialect)`; NULL passes through when `nullable`, else throws `CodecError('CODEC_NULL')`.
+- `CodecError` (extends `DbKitError`): `code` is `CODEC_NULL`, `CODEC_INVALID` or `CODEC_LOSSY`; `table`, `column`, `reason`; message `<table>.<column>: <reason>`, never the value.
+- `validateManifest(manifest, databases: IntrospectedDatabases): ManifestValidation`: `{ ok, issues, generated, report }`. Issue codes: `undeclared-table`, `undeclared-column`, `missing-table`, `missing-column`, `generated-undeclared`, `generated-mismatch`, `pg-type-mismatch`.
+- `introspectSqlite(db: better-sqlite3 Database): IntrospectedSchema`: user tables only; generated columns (`hidden` 2 or 3) flagged.
+- `introspectPostgres(pool, schema = 'public'): Promise<IntrospectedSchema>`: reads `information_schema`.
+- `POSTGRES_CODEC_TYPES`: the `types` option for a `pg` query or client, returning `timestamp`, `timestamptz`, `date`, `json` and `jsonb` as raw text.
+- Types: `CodecManifest`, `CodecManifestInput`, `ColumnSpec`, `TableSpec`, `ColumnCodec`, `ManifestCodecs`, `Dialect` (`'sqlite' | 'postgres'`), `PgValue`, `SqliteValue`, `IntrospectedColumn`, `IntrospectedSchema`, `IntrospectedDatabases`, `ManifestIssue`, `ManifestIssueCode`, `ManifestValidation`.
+
+### `./drizzle`
+
+- `drizzleFor(handle)`: `BetterSQLite3Database` for a `SqliteHandle`, `NodePgDatabase` for a `PostgresHandle`, either for a `DatabaseHandle`.
+- `drizzleExportApp(options: DrizzleExportOptions): SqliteExportApp`: for `runExportSqliteCli`. Builds the template by running the SQLite migrations in `sqliteMigrationsFolder` and compares the Postgres ledger's `created_at` with the `when` of each entry in `postgresMigrationsFolder/meta/_journal.json`. `migrationsTable` defaults to `__drizzle_migrations`, `migrationsSchema` to `drizzle`; the ledger table is added to `skipTables`.
+- Types: `DrizzleExportOptions` (`manifest`, `sqliteMigrationsFolder`, `postgresMigrationsFolder`, `migrationsTable?`, `migrationsSchema?`, `skipTables?`, `smoke?`).
+
+### `./prisma`
+
+- `prismaExportApp(options: PrismaExportOptions): SqliteExportApp`: builds the template with `prisma migrate deploy --schema <sqliteSchemaPath>` against `file:<path>` in the variable `databaseUrlEnv` (default `DATABASE_URL`), and compares `_prisma_migrations` rows that are finished and not rolled back with the directories of `postgresMigrationsDir` that hold a `migration.sql`. `_prisma_migrations` is added to `skipTables`. `prismaBin` defaults to the first `node_modules/.bin/prisma` found walking up from the schema directory; when none exists, building the template throws `prisma binary not found: no node_modules/.bin/prisma above <dir>; pass prismaBin`, and a failed deploy throws `prisma migrate deploy failed for the SQLite template:` plus the last 20 stderr lines.
+- Types: `PrismaExportOptions` (`manifest`, `sqliteSchemaPath`, `postgresMigrationsDir`, `prismaBin?`, `databaseUrlEnv?`, `skipTables?`, `smoke?`).
+
+### `./clone`
+
+Every refusal is a `CloneRefusal` carrying a code from `CLONE_REFUSAL_CODES`; no driver text, value or URL leaves clone. `takeSnapshot`, `planClone`, `reverseClone` and `exportToSqlite` refuse `writers-not-stopped` unless the operator attests `writersStopped: true`.
+
+- `planClone(options: PlanOptions): Promise<ClonePlan>`: snapshots the live SQLite file, scans it and reads the target in one `READ ONLY` transaction; reports every refusal in `plan.refusals` (`plan.ok` is true only when there are none). Throws `CloneRefusal` only when no plan can be built (writers not stopped, live file changed, snapshot failed, target unreachable). The snapshot is removed on every path. `maxSlotRetentionBytes` defaults to 5 GiB.
+- `planFromSnapshot(snapshot: Snapshot, options: PlanOptions): Promise<ClonePlan>`: the same from a verified snapshot you already hold.
+- `takeSnapshot(options: SnapshotOptions): Promise<Snapshot>`: refuses (`CloneRefusal`) without `writersStopped`, when the live file or its `-wal` or `-shm` changed while the snapshot ran, or when the copy fails integrity, foreign-key or encoding checks. The caller owns `snapshot.dispose()` (idempotent; removes the private 0700 temp directory).
+- `executeClone(options: ExecuteOptions): Promise<CloneResult>`: one Postgres transaction: lock, preflight again under the locks, optional `TRUNCATE` (`truncate`), COPY, foreign-key restore, row-by-row verification, receipt, COMMIT. `dryRun` does everything, then ROLLBACK. Defaults: `lockTimeoutMs` 10000, `batchBytes` 1 MiB, `fetchRows` 5000, `commitPollMs` 30000. It writes only to the copied tables (loaded; emptied only with `truncate`), to the foreign keys of copied tables (dropped, then re-added with the same definition), and to the `db_kit` schema and `clone_receipt` table (created if missing, one receipt row). A dry run rolls all of it back. Throws `CloneRefusal` before COMMIT, or `CloneOutcomeError` when the COMMIT outcome is `aborted` or `unknown`.
+- `reverseClone(options: ReverseOptions): Promise<ReverseResult>`: Postgres to a NEW SQLite file at `toSqlitePath` (refused if it, or its `-journal`, `-wal`, `-shm` or `.receipt.json`, exists). `fetchRows` defaults to 5000. `dryRun` leaves nothing at the path. The file appears only after verification; `result.warnings` lists steps that failed after publishing.
+- `exportToSqlite(options: ExportToSqliteOptions): Promise<ExportToSqliteResult>`: builds the app's template in a `db-kit-export-*` temp directory (removed on every path), clears rows a migration seeded into copied tables (`templateRowsCleared`), checks the Postgres ledger against `app.ledger.expected()` (`ledger-mismatch`), runs `reverseClone`, then `app.smoke` on a copy of the result (a throw becomes the warning `smoke-open-failed: <message>`).
+- `buildExportTemplate(app: SqliteExportApp, path: string): Promise<string[]>`: writes the template with `app.buildTemplate(path)`, then runs `DELETE FROM` on every table of `reverseManifestFor(app)` (and removes its `sqlite_sequence` row) in that template file only; returns the names of the tables that held rows.
+- `reverseManifestFor(app: SqliteExportApp): CodecManifest`: the forward manifest with `app.skipTables` declared `copy: false`.
+- `runCloneCli(argv, env, io: CliIo, deps = {}): Promise<number>`: the `db-kit clone` command; returns the exit code (0 success, 1 refused or failed, 2 usage, 3 reverse published with warnings, 4 COMMIT aborted, 5 COMMIT outcome unknown). Reads the target from `DB_KIT_TARGET_URL` and the reverse source from `DB_KIT_SOURCE_URL`, never argv.
+- `runExportSqliteCli(argv, io: CliIo, env, app: SqliteExportApp, opts: ExportCliOptions = {}): Promise<number>`: the `export-sqlite` and `sqlite-template` commands (see *Export for an app*). `sourceUrlEnv` defaults to `DATABASE_URL`.
+- `SOURCE_URL_ENV` = `DB_KIT_SOURCE_URL`, `TARGET_URL_ENV` = `DB_KIT_TARGET_URL`.
+- `CLONE_REFUSAL_CODES`: the refusal-code allowlist (a `const` array; `CloneRefusalCode` is its element type). `describeRefusal(refusal: Refusal): string`: the safe printable text.
+- `CloneRefusal` (extends `DbKitError`, code `CLONE_REFUSED`; `new CloneRefusal(refusal, message = describeRefusal(refusal))`): `refusal` holds `code` and, when relevant, `table`, `column`, `object`. `CloneOutcomeError` (code `CLONE_OUTCOME`; `new CloneOutcomeError('aborted' | 'unknown', runId, transactionId)`): `outcome`, `runId`, `transactionId`. `unknown` means inspect the target; never re-run blindly.
+- `planToText(plan)`, `planToJson(plan)` (64-bit values as strings), `resultToText(result)`, `resultToJson(result)`, `reverseToText(result)`: renderers.
+- `loadTopology(path: string): TopologyEntry[]`: reads the `--topology` JSON file; throws `CloneRefusal` `topology-invalid` for an unreadable or malformed file.
+- `isProduction(identity: TargetIdentity, topology?): boolean`: false only when host, port, `systemIdentifier` and database all match an entry with `production: false`; anything else is production.
+- `productionConfirmation(identity): string`: `host:port/database`, what `--confirm-production` must equal.
+- Types: `CliIo` (`out(text)`, `err(text)`), `ClonePlan`, `PlanOptions`, `PlannedSequence`, `PlannedTable`, `TargetSummary`, `Snapshot`, `SnapshotOptions`, `Refusal`, `CloneRefusalCode`, `TopologyEntry`, `ExecuteOptions`, `CloneResult`, `ProgressEvent`, `TableResult`, `ReverseOptions`, `ReverseResult`, `ReverseTableResult`, `SqliteExportApp`, `ExportToSqliteOptions`, `ExportToSqliteResult`, `ExportCliOptions` (`sourceUrlEnv?`, `tlsCaFileEnv?`).
+
+### `./testing`
+
+- `startTestPostgres(options: StartTestPostgresOptions = {}): Promise<TestPostgres>`: a real Postgres in a temp directory on a free port with password auth. Returns `{ url, config, caPem, startupMs, stop() }`; `stop()` stops it and removes the data directory. A startup failure throws `TEST_POSTGRES_START_FAILED` with the server log; a missing optional peer throws `INVALID_OPTIONS` `Testing against Postgres needs the optional peer "embedded-postgres": install it as a devDependency (npm i -D embedded-postgres)`.
+- `createTestDatabase(server: TestPostgres): Promise<TestDatabase>`: a fresh database on that server: `{ name, url, config, release() }`; `release()` drops it, terminating open connections, and is idempotent.
+- `postgresUrl(config: PostgresConfig, database = config.database): string`: the URL of `config` against another database.
+- `describeEachDialect(name: string, fn: (context: DialectContext) => void, options: DescribeEachDialectOptions = {}): void`: `describe('<name> [sqlite]')` and `describe('<name> [postgres]')`; `dialects` narrows (still narrowed by `DB_KIT_TEST_DIALECTS`). A requested Postgres that cannot start fails its suite; it is never skipped.
+- `dialectsFromEnv(env = process.env): readonly TestDialect[]`: reads `DB_KIT_TEST_DIALECTS` (`sqlite`, `postgres` or `both`, default `both`); anything else throws `INVALID_OPTIONS` `DB_KIT_TEST_DIALECTS must be sqlite, postgres or both (got "<value>")`.
+- `compareSchemas(sqliteHandle, postgresHandle, options: CompareSchemasOptions = {}): Promise<SchemaComparison>`: `{ ok, differences, allowed, report }`; `schema` defaults to `public`; `allow` lists intentional differences.
+- `normalizeExpression(text: string): string`: the normalisation applied to index and CHECK expressions before comparison.
+- Types: `StartTestPostgresOptions` (`extraFlags`, `locale`, `tls`, `onServerLog`), `TestPostgres`, `TestDatabase`, `TestDialect`, `DialectContext` (`dialect`, `url()`, `open(options?)`), `DescribeEachDialectOptions` (`dialects`, `postgres`), `AllowedDifference` (`kind?`, `table?`, `name?`), `CompareSchemasOptions`, `DifferenceKind` (`table-missing`, `column-missing`, `column-type`, `column-nullability`, `column-default`, `primary-key`, `unique`, `index`, `check`), `SchemaComparison`, `SchemaDifference`.
+
+### `./pooling`
+
+`runtimeDatabaseUrl`, `renderPgBouncer` and the types `PoolRoutingOptions`, `PgBouncerDatabase`, `PgBouncerOptions`, `PgBouncerFiles`, as under `.`.
 
 ## Codec manifest
 
